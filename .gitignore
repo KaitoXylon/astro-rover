@@ -1,0 +1,17 @@
+# virtual environments (packages live here, several GB)
+venv/
+.venv/
+
+# python cache
+__pycache__/
+
+# Ultralytics output folder and model weights (downloaded automatically)
+runs/
+*.pt
+
+# recordings
+*.mp4
+
+# scratch files
+test.py
+camera.py
