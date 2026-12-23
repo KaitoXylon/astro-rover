@@ -22,9 +22,10 @@ TARGET_HEIGHT = 0.70    # CALIBRATE: box height when the astronaut is at the wan
 STOP_HEIGHT = 0.90      # at or above this the astronaut is too close (or cropped): stop
 
 
-def steer(mode, box, frame_w, frame_h):
-    """box is (cx, cy, w, h) in pixels for the locked person, or None."""
-    if mode != "FOLLOW" or box is None:
+def steer(box, frame_w, frame_h):
+    """box is (cx, cy, w, h) in pixels for the locked person, or None.
+    Mission control decides whether this suggestion is actually used."""
+    if box is None:
         return 0.0, 0.0
 
     cx, _, _, h = box
@@ -65,33 +66,30 @@ FAR = (320, 240, 100, 0.30 * H)       # centred, small box: far away
 AT_TARGET = (320, 240, 200, TARGET_HEIGHT * H)
 TOO_CLOSE = (320, 240, 300, 0.95 * H)
 
-# only FOLLOW moves, and no box means no motion
-assert steer("STAY", FAR, W, H) == (0.0, 0.0)
-assert steer("SEARCH", FAR, W, H) == (0.0, 0.0)
-assert steer("FOUND", FAR, W, H) == (0.0, 0.0)
-assert steer("FOLLOW", None, W, H) == (0.0, 0.0)
+# no box means no motion
+assert steer(None, W, H) == (0.0, 0.0)
 
 # far and centred: drive forward, no turn
-lin, ang = steer("FOLLOW", FAR, W, H)
+lin, ang = steer(FAR, W, H)
 assert 0 < lin <= MAX_LINEAR and ang == 0.0
 
 # person on the right turns right (negative), on the left turns left (positive)
-assert steer("FOLLOW", (560, 240, 100, 0.30 * H), W, H)[1] < 0
-assert steer("FOLLOW", (80, 240, 100, 0.30 * H), W, H)[1] > 0
+assert steer((560, 240, 100, 0.30 * H), W, H)[1] < 0
+assert steer((80, 240, 100, 0.30 * H), W, H)[1] > 0
 
 # small offset is inside the dead zone
-assert steer("FOLLOW", (330, 240, 100, 0.30 * H), W, H)[1] == 0.0
+assert steer((330, 240, 100, 0.30 * H), W, H)[1] == 0.0
 
 # off-centre is slower than centred
-assert steer("FOLLOW", (560, 240, 100, 0.30 * H), W, H)[0] < lin
+assert steer((560, 240, 100, 0.30 * H), W, H)[0] < lin
 
 # at the target distance: stop; too close: stop everything; closer than target: never reverse
-assert steer("FOLLOW", AT_TARGET, W, H) == (0.0, 0.0)
-assert steer("FOLLOW", TOO_CLOSE, W, H) == (0.0, 0.0)
-assert steer("FOLLOW", (320, 240, 200, 0.80 * H), W, H)[0] == 0.0
+assert steer(AT_TARGET, W, H) == (0.0, 0.0)
+assert steer(TOO_CLOSE, W, H) == (0.0, 0.0)
+assert steer((320, 240, 200, 0.80 * H), W, H)[0] == 0.0
 
 # speed caps hold even for a huge error
-lin, ang = steer("FOLLOW", (639, 240, 10, 5), W, H)
+lin, ang = steer((639, 240, 10, 5), W, H)
 assert 0 <= lin <= MAX_LINEAR and abs(ang) <= MAX_ANGULAR
 
 # same_person: small movement is fine, a big jump or a big size change is not

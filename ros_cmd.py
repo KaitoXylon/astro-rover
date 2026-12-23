@@ -1,4 +1,4 @@
-"""Publishes velocity commands on /cmd_vel (ROS 2 Jazzy).
+"""Publishes velocity commands (Twist) and simple words (String) on ROS 2 Jazzy.
 
 If rclpy is not installed this runs as a dry run that only prints, so the rest of
 the project can be developed on a machine without ROS 2.
@@ -20,30 +20,34 @@ try:
     import rclpy
     from rclpy.signals import SignalHandlerOptions
     from geometry_msgs.msg import Twist, TwistStamped
+    from std_msgs.msg import String
     from rclpy.node import Node
     HAVE_ROS = True
 except ImportError:
     HAVE_ROS = False
 
-TOPIC = "/cmd_vel"
 USE_STAMPED = False   # check what the motor driver wants: ros2 topic info /cmd_vel --verbose
 PUBLISH_HZ = 10
 STALE_AFTER = 0.5     # seconds
 
 
 class CmdVelPublisher:
-    def __init__(self):
+    def __init__(self, node_name, topic, word_topic=None):
+        """topic: where speeds go. word_topic: where say() sends words (optional)."""
         self._cmd = (0.0, 0.0)
         self._stamp = time.monotonic()
         self._closed = False
         self._last_printed = None
+        self._word_topic = word_topic
 
         if HAVE_ROS:
             # keep Ctrl+C for our own code, so the stop command still goes out
             rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-            self._node = Node("astro_follow")
+            self._node = Node(node_name)
             msg_type = TwistStamped if USE_STAMPED else Twist
-            self._pub = self._node.create_publisher(msg_type, TOPIC, 10)
+            self._pub = self._node.create_publisher(msg_type, topic, 10)
+            if word_topic is not None:
+                self._word_pub = self._node.create_publisher(String, word_topic, 10)
             self._node.create_timer(1.0 / PUBLISH_HZ, self._tick)
             threading.Thread(target=rclpy.spin, args=(self._node,), daemon=True).start()
         else:
@@ -61,6 +65,15 @@ class CmdVelPublisher:
         if self._node is None and self._cmd != self._last_printed:
             print(f"cmd_vel linear={linear:.2f} angular={angular:.2f}")
             self._last_printed = self._cmd
+
+    def say(self, word):
+        """Send one word, e.g. "FOLLOW", on word_topic."""
+        if self._node is None:
+            print(f"{self._word_topic}: {word}")
+            return
+        msg = String()
+        msg.data = word
+        self._word_pub.publish(msg)
 
     def _tick(self):
         linear, angular = self._cmd
