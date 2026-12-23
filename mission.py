@@ -15,6 +15,8 @@ from std_msgs.msg import String
 from state_machine import next_state
 
 STALE_AFTER = 0.5  # seconds; an older suggested speed is not used
+MAX_SPEED = 0.5    # m/s, forward or backward, CALIBRATE
+MAX_TURN = 0.5     # rad/s, left or right, CALIBRATE
 
 # whose speed to use in each state; a state not listed here means stand still
 SPEED_SOURCE = {"GO_TO_GNSS": "nav", "FOLLOW": "follow", "COME": "follow", "TELEOP": "teleop"}
@@ -70,7 +72,12 @@ class Mission(Node):
             speed, arrived = self.speeds[source]
             if time.monotonic() - arrived <= STALE_AFTER:
                 cmd = speed
-        self.cmd_pub.publish(cmd)
+
+        # limit the speed before it goes to the motors
+        safe = Twist()
+        safe.linear.x = max(-MAX_SPEED, min(cmd.linear.x, MAX_SPEED))
+        safe.angular.z = max(-MAX_TURN, min(cmd.angular.z, MAX_TURN))
+        self.cmd_pub.publish(safe)
 
         # sent every tick so a node that starts late still hears them
         state = String()

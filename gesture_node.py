@@ -5,20 +5,27 @@
 #   locked person gone -> sends "PERSON_LOST" on /astronaut/cmd
 # Every frame it also sends a suggested speed on /follow/cmd_vel.
 # It never drives the rover: mission control decides whether to use the speed.
+# Topic in: /zed/zed_node/rgb/color/rect/image (Image)  the ZED picture
 
 import cv2
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.signals import SignalHandlerOptions
+from geometry_msgs.msg import Twist
+from sensor_msgs.msg import Image
+from std_msgs.msg import String
 from ultralytics import YOLO
 from steering import steer, same_person
-from ros_cmd import CmdVelPublisher
-
-model = YOLO("yolo26m-pose.pt")
-cam = cv2.VideoCapture(0)
-out = CmdVelPublisher("gesture_node", "/follow/cmd_vel", "/astronaut/cmd")
 
 # keypoint numbers (COCO)
 NOSE = 0
 L_SHOULDER, R_SHOULDER = 5, 6
 L_WRIST, R_WRIST = 9, 10
+
+HOLD_FRAMES = 3    # a gesture must be held this many frames in a row
+LOST_FRAMES = 8    # frames without the locked person before PERSON_LOST
 
 
 def hand_above_head(person, wrist):
@@ -54,99 +61,140 @@ def get_gesture(person):
     return "NONE"
 
 
-hold_frames = 3    # a gesture must be held this many frames in a row
-lost_frames = 8    # frames without the locked person before PERSON_LOST
+class GestureNode(Node):
+    def __init__(self):
+        super().__init__("gesture_node")
+        self.model = YOLO("yolo26m-pose.pt")
 
-locked_id = None   # tracker id of the astronaut, None = nobody locked
-prev_box = None    # their box last frame, to catch tracker id swaps
-missing = 0
+        self.locked_id = None   # tracker id of the astronaut, None = nobody locked
+        self.prev_box = None    # their box last frame, to catch tracker id swaps
+        self.missing = 0
 
-last_gesture = "NONE"
-last_who = None
-count = 0
-armed = True       # hands must go back to NONE before the next command
+        self.last_gesture = "NONE"
+        self.last_who = None
+        self.count = 0
+        self.armed = True       # hands must go back to NONE before the next command
 
-while True:
-    ret, frame = cam.read()
-    if not ret:
-        print("Could NOT read the camera.")
-        break
-    frame_h, frame_w = frame.shape[0], frame.shape[1]
+        self.cmd_pub = self.create_publisher(Twist, "/follow/cmd_vel", 10)
+        self.word_pub = self.create_publisher(String, "/astronaut/cmd", 10)
 
-    detect = model.track(frame, persist=True, verbose=False)
-    annotate = detect[0].plot()
-    kp = detect[0].keypoints.xy.tolist()
+        # keep only the newest picture, YOLO is slower than the camera
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Image, "/zed/zed_node/rgb/color/rect/image", self.on_image, qos)
+        print("waiting for the ZED picture...")
 
-    ids = detect[0].boxes.id
-    if ids is None:
-        id_list = [None] * len(kp)
-    else:
-        id_list = ids.int().tolist()
+    def on_image(self, msg):
+        channels = msg.step // msg.width   # ZED sends BGRA: 4 numbers per pixel
+        pixels = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.width, channels)
+        frame = pixels[:, :, :3].copy()    # OpenCV wants only B, G, R
+        frame_h, frame_w = frame.shape[0], frame.shape[1]
 
-    gesture = "NONE"
-    who = None   # id of the person giving the gesture
-    box = None   # box of the locked person, if seen
+        detect = self.model.track(frame, persist=True, verbose=False)
+        annotate = detect[0].plot()
 
-    if locked_id is None:
-        # nobody locked: anyone may LOCK
-        for i in range(len(kp)):
-            if id_list[i] is not None and get_gesture(kp[i]) == "LOCK":
-                gesture = "LOCK"
-                who = id_list[i]
-                break
-    elif locked_id in id_list:
-        # locked: only listen to the astronaut
-        i = id_list.index(locked_id)
-        box = detect[0].boxes.xywh[i].tolist()
-        if prev_box is None or same_person(prev_box, box, frame_w):
-            gesture = get_gesture(kp[i])
-            who = locked_id
+        gesture, who, box = self.find_gesture(detect[0], frame_w)
+        self.check_lost(box)
+        self.use_gesture(gesture, who)
+
+        lin, ang = steer(box, frame_w, frame_h)
+        cmd = Twist()
+        cmd.linear.x = lin
+        cmd.angular.z = ang
+        self.cmd_pub.publish(cmd)
+
+        cv2.putText(annotate, f"locked={self.locked_id} gesture={gesture} v={lin:.2f} w={ang:.2f}",
+                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        cv2.imshow("gesture_node", annotate)
+        cv2.waitKey(1)  # needed to draw the window
+
+    def find_gesture(self, result, frame_w):
+        kp = result.keypoints.xy.tolist()
+
+        ids = result.boxes.id
+        if ids is None:
+            id_list = [None] * len(kp)
         else:
-            box = None  # same id, very different box: tracker swapped people
+            id_list = ids.int().tolist()
 
-    # is the locked astronaut still here?
-    if locked_id is not None:
-        if box is None:
-            missing += 1
-            if missing == lost_frames:
-                out.say("PERSON_LOST")
-                print("lost astronaut", locked_id)
-                locked_id = None
-                prev_box = None
+        gesture = "NONE"
+        who = None   # id of the person giving the gesture
+        box = None   # box of the locked person, if seen
+
+        if self.locked_id is None:
+            # nobody locked: anyone may LOCK
+            for i in range(len(kp)):
+                if id_list[i] is not None and get_gesture(kp[i]) == "LOCK":
+                    gesture = "LOCK"
+                    who = id_list[i]
+                    break
+        elif self.locked_id in id_list:
+            # locked: only listen to the astronaut
+            i = id_list.index(self.locked_id)
+            box = result.boxes.xywh[i].tolist()
+            if self.prev_box is None or same_person(self.prev_box, box, frame_w):
+                gesture = get_gesture(kp[i])
+                who = self.locked_id
+            else:
+                box = None  # same id, very different box: tracker swapped people
+
+        return gesture, who, box
+
+    def check_lost(self, box):
+        # is the locked astronaut still here?
+        if self.locked_id is not None:
+            if box is None:
+                self.missing += 1
+                if self.missing == LOST_FRAMES:
+                    self.say("PERSON_LOST")
+                    print("lost astronaut", self.locked_id)
+                    self.locked_id = None
+                    self.prev_box = None
+            else:
+                self.missing = 0
+                self.prev_box = box
+
+    def use_gesture(self, gesture, who):
+        # debounce: same gesture from the same person for HOLD_FRAMES frames
+        if gesture == self.last_gesture and who == self.last_who:
+            self.count += 1
         else:
-            missing = 0
-            prev_box = box
+            self.last_gesture = gesture
+            self.last_who = who
+            self.count = 1
 
-    # debounce: same gesture from the same person for hold_frames frames
-    if gesture == last_gesture and who == last_who:
-        count += 1
-    else:
-        last_gesture = gesture
-        last_who = who
-        count = 1
+        if self.count == HOLD_FRAMES:
+            if gesture == "NONE":
+                self.armed = True
+            elif self.armed:
+                self.armed = False
+                if gesture == "LOCK" and self.locked_id is None:
+                    self.locked_id = who
+                    self.prev_box = None
+                    self.missing = 0
+                    print("locked astronaut", who)
+                elif gesture == "FOLLOW":
+                    self.say("FOLLOW")
 
-    if count == hold_frames:
-        if gesture == "NONE":
-            armed = True
-        elif armed:
-            armed = False
-            if gesture == "LOCK" and locked_id is None:
-                locked_id = who
-                prev_box = None
-                missing = 0
-                print("locked astronaut", who)
-            elif gesture == "FOLLOW":
-                out.say("FOLLOW")
+    def say(self, word):
+        msg = String()
+        msg.data = word
+        self.word_pub.publish(msg)
 
-    lin, ang = steer(box, frame_w, frame_h)
-    out.send(lin, ang)
 
-    cv2.putText(annotate, f"locked={locked_id} gesture={gesture} v={lin:.2f} w={ang:.2f}",
-                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-    cv2.imshow("gesture_node", annotate)
-    if cv2.waitKey(1) == ord("q"):
-        break
+def main():
+    # keep Ctrl+C for our own code, so the stop command still goes out
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    node = GestureNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.cmd_pub.publish(Twist())  # stop
+        node.destroy_node()
+        rclpy.shutdown()
+        cv2.destroyAllWindows()
 
-out.shutdown()
-cam.release()
-cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
